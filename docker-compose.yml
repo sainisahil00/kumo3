@@ -1,0 +1,8 @@
+services:
+  kumo:
+    build: .
+    image: kumo3:latest
+    container_name: kumo3
+    ports:
+      - "80:5000"
+    restart: unless-stopped
