@@ -1,211 +1,108 @@
-name: Kumo3 Python CI-CD Pipeline
+name: Python CI/CD
 
 on:
   push:
-    branches:
-      - main
-
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
+env:
+  IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/myapp
+  CONTAINER_NAME: myapp
+  APP_PORT: 5000
 
 jobs:
-
-  # =================================
-  # STAGE 1: TEST
-  # =================================
-
-  test:
-    name: Test Python Application
+  # ---------- CI: lint + test (runs on every push and PR) ----------
+  ci:
     runs-on: ubuntu-latest
-
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
     steps:
-
-      - name: Checkout Repository
+      - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
+          cache: pip
 
-      - name: Install System Packages
+      - name: Install dependencies
         run: |
-          sudo apt update
-          sudo apt install -y python3-venv
-
-      - name: Create Virtual Environment
-        run: |
-          python -m venv venv
-
-      - name: Activate Environment and Install Requirements
-        run: |
-          source venv/bin/activate
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install flake8 pytest
 
-      - name: Validate Python Code
-        run: |
-          source venv/bin/activate
-          python -m compileall -q .
+      - name: Lint with flake8
+        run: flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
 
-      - name: Check Dependencies
-        run: |
-          source venv/bin/activate
-          pip check
+      - name: Run tests
+        run: pytest
 
-
-  # =================================
-  # STAGE 2: BUILD
-  # =================================
-
+  # ---------- CD: build image and push to Docker Hub (main only) ----------
   build:
-    name: Build Python Application
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    needs: test
-
     steps:
-
-      - name: Checkout Repository
+      - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Create Build Directory
-        run: |
-          mkdir -p /tmp/kumo3-build
-
-      - name: Create Deployment Package
-        run: |
-          tar \
-            --exclude=.git \
-            --exclude=.github \
-            --exclude=venv \
-            --exclude=__pycache__ \
-            --exclude=.pytest_cache \
-            --exclude=*.pyc \
-            -czf /tmp/kumo3-build/kumo3-build.tar.gz \
-            .
-
-      - name: Upload Build Artifact
-        uses: actions/upload-artifact@v4
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
         with:
-          name: kumo3-build
-          path: /tmp/kumo3-build/kumo3-build.tar.gz
-          retention-days: 3
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
 
-  # =================================
-  # STAGE 3: DEPLOY
-  # =================================
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
+  # ---------- CD: deploy to AWS EC2 ----------
   deploy:
-    name: Deploy to AWS EC2
-    runs-on: ubuntu-latest
     needs: build
-
+    runs-on: ubuntu-latest
     steps:
-
-      - name: Download Build Artifact
-        uses: actions/download-artifact@v4
+      - name: Deploy to EC2
+        uses: appleboy/ssh-action@v1.0.3
         with:
-          name: kumo3-build
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script_stop: true
+          script: |
+            echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login -u "${{ secrets.DOCKERHUB_USERNAME }}" --password-stdin
+            docker pull ${{ env.IMAGE_NAME }}:${{ github.sha }}
+            docker stop ${{ env.CONTAINER_NAME }} || true
+            docker rm ${{ env.CONTAINER_NAME }} || true
+            docker run -d \
+              --name ${{ env.CONTAINER_NAME }} \
+              --restart unless-stopped \
+              -p 80:${{ env.APP_PORT }} \
+              ${{ env.IMAGE_NAME }}:${{ github.sha }}
+            docker image prune -f
 
-      - name: Setup SSH
+      - name: Health check
         run: |
-          mkdir -p ~/.ssh
-
-          printf '%s\n' "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/ec2_key
-
-          chmod 600 ~/.ssh/ec2_key
-
-          ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts
-
-      - name: Copy Build to EC2
-        run: |
-          scp -i ~/.ssh/ec2_key \
-            kumo3-build.tar.gz \
-            ubuntu@${{ secrets.EC2_HOST }}:/tmp/kumo3-build.tar.gz
-
-      - name: Deploy Python Application
-        run: |
-          ssh -i ~/.ssh/ec2_key \
-            ubuntu@${{ secrets.EC2_HOST }} << 'EOF'
-
-          set -e
-
-          echo "Starting Kumo3 Deployment"
-
-          # 1. Update Ubuntu
-          sudo apt update
-
-          # 2. Install Python and required packages
-          sudo apt install -y \
-            git \
-            python3 \
-            python3-pip \
-            python3-venv \
-            tar
-
-          # 3. Create application directory
-          sudo mkdir -p /var/www/kumo3
-
-          sudo chown -R ubuntu:ubuntu /var/www/kumo3
-
-          cd /var/www/kumo3
-
-          # 4. Remove previous application files
-          find . -mindepth 1 -maxdepth 1 \
-            ! -name venv -exec rm -rf {} +
-
-          # 5. Extract new deployment package
-          tar -xzf /tmp/kumo3-build.tar.gz -C /var/www/kumo3
-
-          # 6. Create Python virtual environment
-          if [ ! -d venv ]; then
-            python3 -m venv venv
-          fi
-
-          # 7. Activate virtual environment
-          source venv/bin/activate
-
-          # 8. Upgrade pip
-          python -m pip install --upgrade pip
-
-          # 9. Install requirements.txt
-          echo "Installing Python requirements..."
-
-          pip install -r requirements.txt
-
-          # 10. Create systemd service
-          sudo tee /etc/systemd/system/kumo3.service > /dev/null << 'SERVICE'
-          [Unit]
-          Description=Kumo3 Python Application
-          After=network.target
-
-          [Service]
-          User=ubuntu
-          WorkingDirectory=/var/www/kumo3
-          Environment="PATH=/var/www/kumo3/venv/bin"
-          ExecStart=/var/www/kumo3/venv/bin/python /var/www/kumo3/app.py
-          Restart=always
-          RestartSec=5
-
-          [Install]
-          WantedBy=multi-user.target
-          SERVICE
-
-          # 11. Reload systemd
-          sudo systemctl daemon-reload
-
-          # 12. Enable service
-          sudo systemctl enable kumo3
-
-          # 13. Restart application
-          sudo systemctl restart kumo3
-
-          # 14. Verify service
-          sudo systemctl is-active --quiet kumo3
-
-          echo "Kumo3 Deployment Successful!"
-
-          EOF
+          for i in {1..10}; do
+            if curl -fsS "http://${{ secrets.EC2_HOST }}" > /dev/null; then
+              echo "App is up"
+              exit 0
+            fi
+            echo "Waiting for app... ($i/10)"
+            sleep 5
+          done
+          echo "Health check failed"
+          exit 1
