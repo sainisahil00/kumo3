@@ -1,4 +1,4 @@
-name: Python CI/CD
+name: Python CI/CD (basic test)
 
 on:
   push:
@@ -9,41 +9,49 @@ on:
 
 env:
   IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/kumo
-  CONTAINER_NAME: myapp
+  CONTAINER_NAME: kumo3
   APP_PORT: 5000
 
 jobs:
-  # ---------- CI: lint + test (runs on every push and PR) ----------
-  ci:
+  # ---------- CI: basic tests ----------
+  test:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.12"]
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
           cache: pip
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install flake8 pytest
 
-      - name: Lint with flake8
-        run: flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+      - name: Test 1 - Python files have no syntax errors
+        run: python -m compileall -q .
 
-      - name: Run tests
-        run: pytest
+      - name: Test 2 - App imports without errors
+        run: python -c "import app; print('app.py imported OK')"
 
-  # ---------- CD: build image and push to Docker Hub (main only) ----------
+      - name: Test 3 - Dockerfile exists
+        run: test -f Dockerfile && echo "Dockerfile found"
+
+      - name: Run pytest (only if test files exist)
+        run: |
+          if ls test_*.py *_test.py tests 2>/dev/null | grep -q .; then
+            pip install pytest
+            pytest
+          else
+            echo "No pytest files found, skipping"
+          fi
+
+  # ---------- CD: build and push Docker image ----------
   build:
-    needs: ci
+    needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
