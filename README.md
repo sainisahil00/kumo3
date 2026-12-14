@@ -1,6 +1,6 @@
 # Kumo (雲)
 
-A cloud storage website with a liquid-glass interface, built with Python (Flask) and SQLite.
+A cloud storage website with a liquid-glass interface, built with Python (Flask) and SQLite. 
 
 ## Run it
 
